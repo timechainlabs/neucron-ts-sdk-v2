@@ -1,0 +1,114 @@
+# Security checks: free, open-source tools only. Added after the Dec 2026 malware incident.
+#   malware  - blocks: the obfuscated build-config payload seen in Dec 2026 (global.o= / _$_xxxx / createRequire + long space run)
+#   secrets  - blocks: gitleaks on the new commits of a push or PR; weekly/manual runs report secrets already in the tree
+#   deps     - report: osv-scanner, known vulnerabilities in npm/Go/Rust/Python lockfiles (PRs, weekly, manual)
+#   sast     - report: semgrep community rules (PRs, weekly, manual)
+# Tool versions are pinned and their downloads checksum-verified.
+name: security
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  malware:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Scan for injected build-config payload
+        run: |
+          PAT='global\.[oi]=|_\$jso|_\$_[0-9a-f]{4}=\(function|[;}] {150,}[^ ]|createRequire\(import\.meta\.url\)'
+          if git grep -nIE "$PAT" -- ':!*.min.js' ':!*.map' ':!*lock*' | cut -c1-200 > hits.txt; then
+            echo "::error::Possible injected malware payload found"
+            cat hits.txt
+            { echo "## Possible malware payload"; echo '```'; cat hits.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "No payload markers found."
+
+  secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install gitleaks 8.30.1
+        run: |
+          curl -sSfL -o gl.tgz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gl.tgz" | sha256sum -c -
+          tar -xzf gl.tgz -C "$RUNNER_TEMP" gitleaks && rm gl.tgz
+      - name: Scan new commits (blocking)
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then RANGE="$BASE..$HEAD"
+          elif [ -z "$BEFORE" ] || [ "$BEFORE" = 0000000000000000000000000000000000000000 ] || ! git cat-file -e "$BEFORE" 2>/dev/null; then RANGE="-1 $HEAD"
+          else RANGE="$BEFORE..$HEAD"; fi
+          echo "Scanning $RANGE"
+          "$RUNNER_TEMP/gitleaks" git . --no-banner --redact --log-opts="$RANGE"
+      - name: Report secrets already in the tree
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          "$RUNNER_TEMP/gitleaks" dir . --no-banner --redact -f csv -r leaks.csv --exit-code 0
+          n=$(($(wc -l < leaks.csv) - 1)); [ "$n" -lt 0 ] && n=0
+          echo "::warning::gitleaks: $n possible secrets in the current files"
+          { echo "## gitleaks: $n possible secrets in the current files (values redacted)"; echo '```'; cut -d, -f1,2,5 leaks.csv | head -200; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  deps:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install osv-scanner 2.8.0
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/osv-scanner" https://github.com/google/osv-scanner/releases/download/v2.8.0/osv-scanner_linux_amd64
+          echo "8ef2f8645e489d8801cfa658c6e7baca2a51e8972170a09e80bedd4ccb768494  $RUNNER_TEMP/osv-scanner" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/osv-scanner"
+      - name: Scan lockfiles for known vulnerabilities (report only)
+        run: |
+          set +e
+          "$RUNNER_TEMP/osv-scanner" scan source -r . --format markdown > osv.md 2> osv.err
+          rc=$?
+          if [ $rc -eq 1 ]; then echo "::warning::osv-scanner found vulnerable dependencies (see summary)"; fi
+          if [ $rc -gt 1 ] && ! grep -q "No package sources found" osv.err; then cat osv.err; fi
+          { echo "## osv-scanner"; cat osv.md; grep -h "No package sources found" osv.err; } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+
+  sast:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Semgrep community rules (report only)
+        run: |
+          semgrep scan --config p/default --metrics=off --text --output semgrep.txt --quiet || true
+          n=$(grep -oE '[0-9]+ Code Findings?' semgrep.txt | grep -oE '^[0-9]+' || echo 0)
+          echo "::warning::semgrep: ${n:-0} findings (see summary)"
+          { echo "## semgrep (p/default)"; echo '```'; head -c 60000 semgrep.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
