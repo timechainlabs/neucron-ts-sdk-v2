@@ -1,5 +1,5 @@
 # Security checks: free, open-source tools only. Added after the Dec 2026 malware incident.
-#   malware  - blocks: the obfuscated build-config payload seen in Dec 2026 (global.o= / _$_xxxx / createRequire + long space run)
+#   malware  - blocks: the obfuscated build-config payload seen in Dec 2026 (obfuscated JS appended after a long run of spaces)
 #   secrets  - blocks: gitleaks on the new commits of a push or PR; weekly/manual runs report secrets already in the tree
 #   deps     - report: osv-scanner, known vulnerabilities in npm/Go/Rust/Python lockfiles (PRs, weekly, manual)
 #   sast     - report: semgrep community rules (PRs, weekly, manual)
@@ -31,7 +31,9 @@ jobs:
       - name: Scan for injected build-config payload
         run: |
           PAT='global\.[oi]=|_\$jso|_\$_[0-9a-f]{4}=\(function|[;}] {150,}[^ ]|createRequire\(import\.meta\.url\)'
-          if git grep -nIE "$PAT" -- ':!*.min.js' ':!*.map' ':!*lock*' | cut -c1-200 > hits.txt; then
+          git grep -nIE "$PAT" -- ':!*.min.js' ':!*.map' ':!*lock*' ':!.github/workflows/security.yml' > hits.raw || true
+          cut -c1-200 hits.raw > hits.txt
+          if [ -s hits.txt ]; then
             echo "::error::Possible injected malware payload found"
             cat hits.txt
             { echo "## Possible malware payload"; echo '```'; cat hits.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
